@@ -278,6 +278,22 @@ end
     @test_logs (:warn, r"convert(.+) is deprecated") convert(IOStream, m)
 end
 
+@testset "Freeing zero-copy messages" begin
+    s1 = Socket(REP)
+    s2 = Socket(REQ)
+    ZMQ.bind(s1, "tcp://127.0.0.1:*")
+    ZMQ.connect(s2, s1.last_endpoint[1:end - 1])
+
+    m = Message("foobar")
+    @test !ZMQ.isfreed(m)
+    ZMQ.send(s2, m)
+    @test unsafe_string(ZMQ.recv(s1)) == "foobar"
+    @test timedwait(() -> ZMQ.isfreed(m), 10) === :ok
+
+    close(s1)
+    close(s2)
+end
+
 @testset "ZMQ resource management" begin
     local leaked_req_socket, leaked_rep_socket
     ZMQ.Socket(ZMQ.REQ) do req_socket

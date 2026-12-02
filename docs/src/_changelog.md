@@ -13,6 +13,10 @@ Changelog](https://keepachangelog.com).
 - Implemented a [`Poller`](@ref) to poll multiple ZMQ sockets ([#262]). This
   also required bumping the minimum supported Julia version to 1.10.
 
+### Fixed
+- Fixed a segfault that could happen if the garbage collector ran while ZMQ was
+  freeing a zero-copy [`Message`](@ref) from one of its own threads.
+
 ## [v1.5.1] - 2025-11-04
 
 ### Fixed

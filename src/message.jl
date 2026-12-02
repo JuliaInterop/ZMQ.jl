@@ -7,20 +7,34 @@ include("_message.jl")
 # used in uv_async_send to tell Julia to when zeromq is done with the data.
 const gc_protect = Dict{Ptr{Cvoid},Any}()
 
-# callback argument for AsyncCondition
-gc_protect_cb(work) = (pop!(gc_protect, work.handle, nothing); Base.close(work))
+# Stop protecting an object. Called by its AsyncCondition, or directly if creating
+# the Message fails.
+unprotect_obj(guard) = (pop!(gc_protect, guard.handle, nothing); Base.close(guard))
 
-function gc_protect_handle(obj::Any)
-    work = Base.AsyncCondition(gc_protect_cb)
-    gc_protect[work.handle] = (work,obj)
-    work.handle
+function protect_obj(obj::Any)
+    guard = Base.AsyncCondition(unprotect_obj)
+    gc_protect[guard.handle] = (guard,obj)
+    return guard
 end
 
-# Thread-safe zeromq callback when data is freed, passed to zmq_msg_init_data.
-# The hint parameter will be a uv_async_t* pointer.
-function gc_free_fn(data::Ptr{Cvoid}, hint::Ptr{Cvoid})
-    ccall(:uv_async_send,Cint,(Ptr{Cvoid},),hint)
-end
+# Return a pointer to the function that zeromq calls when it is done with a buffer.
+# The hint argument is a uv_async_t* pointer.
+#
+# This must not be a @cfunction. zeromq may call it from its own threads, which
+# block SIGSEGV, and entering Julia there runs a GC safepoint, which is fatal.
+#
+# llvmcall cannot return a function's address directly, so `entry` does that.
+gc_free_fn_ptr() = Base.llvmcall(("""
+    declare i32 @uv_async_send(i8*)
+    define internal void @zmq_jl_free_fn(i8* %data, i8* %hint) {
+      call i32 @uv_async_send(i8* %hint)
+      ret void
+    }
+    define i8* @entry() alwaysinline {
+      %p = bitcast void (i8*, i8*)* @zmq_jl_free_fn to i8*
+      ret i8* %p
+    }
+    """, "entry"), Ptr{Cvoid}, Tuple{})
 
 """
     mutable struct Message <: AbstractArray{UInt8, 1}
@@ -94,12 +108,14 @@ mutable struct Message <: AbstractArray{UInt8, 1}
     """
     function Message(origin::Any, m::Ptr{T}, len::Integer) where {T}
         zmsg = new()
-        setfield!(zmsg, :handle, gc_protect_handle(origin))
-        gc_free_fn_c = @cfunction(gc_free_fn, Cint, (Ptr{Cvoid}, Ptr{Cvoid}))
-        rc = lib.zmq_msg_init_data(zmsg, m, len, gc_free_fn_c, getfield(zmsg, :handle))
+        guard = protect_obj(origin)
+        setfield!(zmsg, :handle, guard.handle)
+        rc = lib.zmq_msg_init_data(zmsg, m, len, gc_free_fn_ptr(), guard.handle)
         if rc != 0
-            gc_free_fn(C_NULL, getfield(zmsg, :handle)) # don't leak memory on error
-            throw(StateError(jl_zmq_error_str()))
+            # unprotect_obj() may yield and change errno, so get the error first
+            err = StateError(jl_zmq_error_str())
+            unprotect_obj(guard) # don't leak memory on error
+            throw(err)
         end
         finalizer(close, zmsg)
         return zmsg
