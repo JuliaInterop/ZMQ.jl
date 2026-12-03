@@ -15,7 +15,7 @@ Changelog](https://keepachangelog.com).
 
 ### Fixed
 - Fixed a segfault that could happen if the garbage collector ran while ZMQ was
-  freeing a zero-copy [`Message`](@ref) from one of its own threads.
+  freeing a zero-copy [`Message`](@ref) from one of its own threads ([#275]).
 
 ## [v1.5.1] - 2025-11-04
 
