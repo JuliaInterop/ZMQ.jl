@@ -287,7 +287,7 @@ end
     m = Message("foobar")
     @test !ZMQ.isfreed(m)
     ZMQ.send(s2, m)
-    @test unsafe_string(ZMQ.recv(s1)) == "foobar"
+    @test ZMQ.recv(s1, String) == "foobar"
     @test timedwait(() -> ZMQ.isfreed(m), 10) === :ok
 
     close(s1)
