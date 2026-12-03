@@ -32,7 +32,7 @@ const XSUB = lib.ZMQ_XSUB
 [XREQ](https://zeromq.org/socket-api/#dealer-socket) socket.
 
 !!! compat
-    This is a deprecated alias for [ZMQ.DEALER](@ref).
+    This is a deprecated alias for [`ZMQ.DEALER`](@ref).
 """
 const XREQ = DEALER
 
@@ -40,7 +40,7 @@ const XREQ = DEALER
 [XREP](https://zeromq.org/socket-api/#router-socket) socket.
 
 !!! compat
-    This is a deprecated alias for [ZMQ.ROUTER](@ref).
+    This is a deprecated alias for [`ZMQ.ROUTER`](@ref).
 """
 const XREP = ROUTER
 
@@ -48,7 +48,7 @@ const XREP = ROUTER
 [UPSTREAM](https://zeromq.org/socket-api/#pull-socket) socket.
 
 !!! compat
-    This is a deprecated alias for [ZMQ.PULL](@ref).
+    This is a deprecated alias for [`ZMQ.PULL`](@ref).
 """
 const UPSTREAM = PULL
 
@@ -56,7 +56,7 @@ const UPSTREAM = PULL
 [DOWNSTREAM](https://zeromq.org/socket-api/#push-socket) socket.
 
 !!! compat
-    This is a deprecated alias for [ZMQ.PUSH](@ref).
+    This is a deprecated alias for [`ZMQ.PUSH`](@ref).
 """
 const DOWNSTREAM = PUSH
 
