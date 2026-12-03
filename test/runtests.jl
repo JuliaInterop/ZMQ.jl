@@ -365,16 +365,87 @@ end
         @test ZMQ.recv(sub2, String) == "bar"
     end
 
-    # Test behaviour when a waiter task dies, e.g. because the socket is closed
+    # If a watcher fails then wait() should throw its exception and close the
+    # poller, but close() should not throw.
+    ZMQ.Poller([sub1, sub2]) do poller
+        poller.watchers[1].failure = ErrorException("injected watcher failure")
+        @test_throws ErrorException wait(poller)
+        @test !isopen(poller)
+    end
+
+    # Without an interrupt_handler, an InterruptException thrown to a watcher
+    # should be treated like any other watcher failure.
+    ZMQ.Poller([sub1, sub2]) do poller
+        # Let the watchers park in their wait(), then interrupt one of them
+        sleep(0.1)
+        schedule(poller.tasks[1], InterruptException(); error=true)
+
+        # The watcher should record the failure and exit cleanly
+        @test timedwait(() -> istaskdone(poller.tasks[1]), 5) == :ok
+        @test !istaskfailed(poller.tasks[1])
+
+        @test_throws InterruptException wait(poller)
+        @test !isopen(poller)
+    end
+
+    # An InterruptException thrown to a watcher task shouldn't kill it, the
+    # registered handler should be called and the poller should keep working.
+    let interrupts = Channel{InterruptException}(1)
+        poller = ZMQ.Poller([sub1, sub2]; interrupt_handler=ex -> put!(interrupts, ex))
+        try
+            # Let the watchers park in their wait(), then interrupt one of them
+            sleep(0.1)
+            schedule(poller.tasks[1], InterruptException(); error=true)
+
+            # The handler should be called and the watcher should survive
+            @test take!(interrupts) isa InterruptException
+            @test !istaskdone(poller.tasks[1])
+
+            # The poller should still deliver events
+            ZMQ.send(pub1, "foo")
+            @test wait(poller) == ZMQ.PollResult(sub1, true, false)
+            @test ZMQ.recv(sub1, String) == "foo"
+        finally
+            close(poller)
+        end
+    end
+
+    # A failing interrupt_handler shouldn't kill the watcher either
+    let called = Channel{Bool}(1)
+        handler = ex -> (put!(called, true); error("handler failure"))
+        # Construct the Poller inside @test_logs so the watcher tasks inherit
+        # the test logger and their @error is captured.
+        @test_logs (:error, "Poller interrupt_handler failed") match_mode=:any begin
+            poller = ZMQ.Poller([sub1, sub2]; interrupt_handler=handler)
+            try
+                sleep(0.1)
+                schedule(poller.tasks[1], InterruptException(); error=true)
+
+                @test take!(called)
+                @test !istaskdone(poller.tasks[1])
+
+                ZMQ.send(pub1, "foo")
+                @test wait(poller) == ZMQ.PollResult(sub1, true, false)
+                @test ZMQ.recv(sub1, String) == "foo"
+            finally
+                close(poller)
+            end
+        end
+    end
+
+    # Closing a monitored socket should make wait() throw a StateError
     ZMQ.Poller([sub1, sub2]) do poller
         close(sub1)
-        @test_warn r"Socket error when polling" @test_throws ErrorException wait(poller)
+        @test_throws r"A monitored socket was closed" wait(poller)
     end
 
     # It shouldn't be possible to create a poller with closed sockets
     @test_throws ArgumentError ZMQ.Poller([sub1])
 
-    # Test timeouts and cancellation
+    # It shouldn't be possible to create a poller with no items
+    @test_throws ArgumentError ZMQ.Poller(ZMQ.PollItem[])
+
+    # Test timeouts
     ZMQ.Poller([sub2]) do poller
         # Sanity test
         ZMQ.send(pub2, "foo")
@@ -384,14 +455,6 @@ end
         # Test timeouts work
         e = @elapsed @test_throws ZMQ.TimeoutError wait(poller; timeout=0.1)
         @test e >= 0.1
-
-        # wait(::Poller) should ignore any existing cancellation messages. Also,
-        # this should not hang because the channel should have space for one
-        # cancellation message without blocking.
-        ZMQ.cancel(poller, :foo)
-        ZMQ.send(pub2, "foo")
-        @test wait(poller) == ZMQ.PollResult(sub2, true, false)
-        @test ZMQ.recv(sub2, String) == "foo"
     end
 
     # Test closing the poller from different tasks. Repeat 10 times to try to

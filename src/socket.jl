@@ -1,7 +1,3 @@
-# This is the next bit up from what libuv can return:
-# https://github.com/JuliaLang/julia/blob/b907bd0600f7041cce39a028cd63a1e154b42d62/stdlib/FileWatching/src/FileWatching.jl#L54-L57
-const WAKEUP = Int32(1 << 5)
-
 """
 A ZMQ socket.
 """
@@ -21,8 +17,7 @@ mutable struct Socket
             throw(StateError(jl_zmq_error_str()))
         end
         socket = new(p, ctx)
-        # The extra WAKEUP flag is to watch for wakeup notifications from the poller
-        setfield!(socket, :pollfd, FDWatcher(fd(socket), FDEvent(UV_READABLE | WAKEUP)))
+        setfield!(socket, :pollfd, FDWatcher(fd(socket), FDEvent(UV_READABLE)))
         finalizer(close, socket)
         push!(getfield(ctx, :sockets), WeakRef(socket))
         return socket
@@ -66,8 +61,18 @@ const _socket_type_names = Dict(
 
 function Base.show(io::IO, socket::Socket)
     if isopen(socket)
-        type_name = _socket_type_names[socket.type]
-        last_endpoint = socket.last_endpoint == "\0" ? "" : ", $(socket.last_endpoint[1:end-1])"
+        type_name, last_endpoint = try
+            _socket_type_names[socket.type], socket.last_endpoint
+        catch ex
+            if !(ex isa StateError)
+                rethrow()
+            end
+
+            print(io, Socket, "() (unknown state)")
+            return
+        end
+
+        last_endpoint = last_endpoint == "\0" ? "" : ", $(last_endpoint[1:end-1])"
         print(io, Socket, "($(type_name)$(last_endpoint))")
     else
         print(io, Socket, "() (closed)")
@@ -107,11 +112,23 @@ end
 Base.wait(socket::Socket) = wait(getfield(socket, :pollfd))
 
 function Base.notify(socket::Socket, val::Integer=UV_READABLE)
-    if !isopen(socket)
-        throw(ArgumentError("$(socket) is closed, cannot notify it"))
-    end
+    # uv_pollcb() may call into libuv (uv_poll_stop()), which isn't threadsafe,
+    # so we need to hold the iolock like libuv's own callbacks do.
+    Base.iolock_begin()
+    try
+        # Closing the FDWatcher sets its handle to C_NULL while holding the
+        # iolock, so the handle must be checked under the lock too. Otherwise
+        # the socket could be closed by another thread after the check and we
+        # would pass a null handle to uv_pollcb(), which segfaults.
+        handle = getfield(socket, :pollfd).watcher.handle
+        if !isopen(socket) || handle == C_NULL
+            throw(ArgumentError("Socket is closed, cannot notify it"))
+        end
 
-    @preserve socket uv_pollcb(getfield(socket, :pollfd).watcher.handle, Int32(0), Int32(val))
+        @preserve socket uv_pollcb(handle, Int32(0), Int32(val))
+    finally
+        Base.iolock_end()
+    end
 end
 
 """
