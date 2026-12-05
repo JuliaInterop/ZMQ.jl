@@ -4,6 +4,8 @@ struct PollItem
     writable::Bool
 
     function PollItem(socket::Socket, readable::Bool, writable::Bool)
+        isopen(socket) || throw(ArgumentError("Cannot poll a closed socket: $(socket)"))
+
         if !readable && !writable
             throw(ArgumentError("A PollItem must poll for at least one of readable or writable"))
         end
@@ -167,12 +169,6 @@ and throw the `InterruptException`.
 function Poller(items::Vector{PollItem}; interrupt_handler=nothing)
     if isempty(items)
         throw(ArgumentError("Cannot create a Poller with no items"))
-    end
-
-    for item in items
-        if !isopen(item.socket)
-            throw(ArgumentError("Cannot poll a closed socket: $(item.socket)"))
-        end
     end
 
     watchers = [_Watcher(; item) for item in items]
