@@ -83,6 +83,10 @@ Base.@kwdef mutable struct Poller
     # What wait(::Poller) throws once the poller is closed, set by shutdown!().
     # Protected by cond.
     exception::Union{Exception, Nothing} = nothing
+    # Set by a watcher that caught an InterruptException, so that a running
+    # wait(::Poller) throws one. It's atomic so that the watcher can set it
+    # without taking cond's lock, which wait(::Poller) may be holding.
+    @atomic interrupted::Bool
     # Index of the watcher to start checking from, so that one busy socket
     # can't starve the others. Protected by cond.
     next_start::Int = 1
@@ -99,10 +103,20 @@ Base.isopen(poller::Poller) = !@atomic(poller.closed)
 function _watcher_loop(poller::Poller, w::_Watcher)
     cond = poller.cond
     socket = w.item.socket
+    # Whether we caught an InterruptException and still have to wake
+    # wait(::Poller) so that it sees poller.interrupted
+    wake_for_interrupt = false
 
     while true
         try
             pollfd = @lock cond begin
+                # This is done here rather than in the catch block so that if
+                # taking the lock is interrupted too, we just try again.
+                if wake_for_interrupt
+                    wake_for_interrupt = false
+                    notify(cond)
+                end
+
                 # Wait until wait(::Poller) arms us (or we're closed)
                 while !w.armed && isopen(poller)
                     wait(cond)
@@ -148,15 +162,27 @@ function _watcher_loop(poller::Poller, w::_Watcher)
                 notify(cond)
             end
         catch ex
-            if ex isa InterruptException && !isnothing(poller.interrupt_handler)
+            if ex isa InterruptException
                 # Some environments (e.g. IJulia) may throw an
-                # InterruptException to any task. If there's a handler we pass
-                # the exception to it and keep running, and if the handler
-                # itself throws we only log the error.
-                try
-                    poller.interrupt_handler(ex)
-                catch handler_ex
-                    @error "Poller interrupt_handler failed" exception=(handler_ex, catch_backtrace())
+                # InterruptException to any task. We keep running, and either
+                # pass it on at the top of the loop or give it to the handler
+                # if there is one. If the handler itself throws we only log the
+                # error. Either way an armed watcher goes back to waiting on its
+                # socket, and an event it missed is found by the next
+                # wait(::Poller) when it checks the sockets.
+                if isnothing(poller.interrupt_handler)
+                    # Set the flag now, without the lock, so that a
+                    # wait(::Poller) that holds the lock sees it before it
+                    # returns. Then wake it at the top of the loop in case it's
+                    # blocked.
+                    @atomic poller.interrupted = true
+                    wake_for_interrupt = true
+                else
+                    try
+                        poller.interrupt_handler(ex)
+                    catch handler_ex
+                        @error "Poller interrupt_handler failed" exception=(handler_ex, catch_backtrace())
+                    end
                 end
             else
                 # Close the poller so that wait(::Poller) throws. The message
@@ -208,10 +234,10 @@ flexibility since you can specify which events to monitor for each socket. It
 must be closed with `close(poller)` when finished with.
 
 `interrupt_handler`, if given, is a function that will be called with the
-`InterruptException` when one is thrown to one of the poller's internal tasks.
-This is useful in environments like IJulia where an `InterruptException` may be
-thrown to any task, and the poller will keep working afterwards. If no handler
-is given then the poller is closed, like when an internal task fails.
+`InterruptException` when one is thrown to one of the poller's internal tasks,
+which environments like IJulia may do. If no handler is given then a
+[`wait(::Poller)`](@ref) that is running throws an `InterruptException`. Either
+way the poller keeps working.
 """
 function Poller(items::Vector{PollItem}; interrupt_handler=nothing)
     if isempty(items)
@@ -219,7 +245,7 @@ function Poller(items::Vector{PollItem}; interrupt_handler=nothing)
     end
 
     watchers = [_Watcher(; item) for item in items]
-    poller = Poller(; watchers, interrupt_handler, closed=false)
+    poller = Poller(; watchers, interrupt_handler, closed=false, interrupted=false)
 
     for w in watchers
         push!(poller.tasks, Threads.@spawn _watcher_loop(poller, w))
@@ -302,6 +328,9 @@ function Base.wait(poller::Poller; timeout::Real=-1)
     timer = nothing
 
     @lock cond begin
+        # Drop an interrupt that a watcher got while no one was waiting on the poller
+        @atomic poller.interrupted = false
+
         try
             while true
                 if !isopen(poller)
@@ -311,6 +340,8 @@ function Base.wait(poller::Poller; timeout::Real=-1)
                 # Check the socket statuses, starting the scan just after the
                 # last socket we returned so that no socket is starved.
                 n = length(poller.watchers)
+                found = 0
+                readable = writable = false
                 for offset in 0:n - 1
                     idx = mod1(poller.next_start + offset, n)
                     item = poller.watchers[idx].item
@@ -332,9 +363,23 @@ function Base.wait(poller::Poller; timeout::Real=-1)
                     end
 
                     if readable || writable
-                        poller.next_start = mod1(idx + 1, n)
-                        return PollResult(item.socket, readable, writable)
+                        found = idx
+                        break
                     end
+                end
+
+                # A watcher that was interrupted while we held the lock has set
+                # this without the lock. Checking it here, before returning,
+                # timing out or blocking, means that the interrupt aborts this
+                # call. A ready socket stays ready, so the next call still
+                # returns it.
+                if @atomicswap(poller.interrupted = false)
+                    throw(InterruptException())
+                end
+
+                if found != 0
+                    poller.next_start = mod1(found + 1, n)
+                    return PollResult(poller.watchers[found].item.socket, readable, writable)
                 end
 
                 if timeout == 0

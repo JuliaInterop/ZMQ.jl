@@ -376,18 +376,71 @@ end
     end
 
     # Without an interrupt_handler, an InterruptException thrown to a watcher
-    # should be treated like any other watcher failure.
+    # while no wait() is running should be dropped, and the poller should keep
+    # working.
     ZMQ.Poller([sub1, sub2]) do poller
         # Let the watchers park in their wait(), then interrupt one of them
         sleep(0.1)
         schedule(poller.tasks[1], InterruptException(); error=true)
+        @test timedwait(() -> @atomic(poller.interrupted), 5) == :ok
 
-        # The watcher should close the poller and exit cleanly
-        @test timedwait(() -> istaskdone(poller.tasks[1]), 5) == :ok
-        @test !istaskfailed(poller.tasks[1])
-        @test !isopen(poller)
+        @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+        @test isopen(poller)
+        @test !istaskdone(poller.tasks[1])
 
-        @test_throws StateError wait(poller)
+        ZMQ.send(pub1, "foo")
+        @test wait(poller) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
+    end
+
+    # An InterruptException thrown to a watcher that's blocked on its socket
+    # should interrupt the running wait(), and the poller should keep working.
+    ZMQ.Poller([sub1, sub2]) do poller
+        t = Threads.@spawn try wait(poller) catch ex; ex end
+        watcher = getfield(sub1, :pollfd).fdwatcher.watcher
+        @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+        @lock watcher.notify notify(watcher.notify, InterruptException(); error=true)
+
+        @test fetch(t) isa InterruptException
+        @test isopen(poller)
+        @test !istaskdone(poller.tasks[1])
+
+        ZMQ.send(pub1, "foo")
+        @test wait(poller; timeout=5) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
+    end
+    @test getfield(sub1, :nwaiting) == 0
+
+    # If a watcher is interrupted while it can't take the lock, wait() should
+    # still throw the interrupt, even if it then finds a ready socket. Here the
+    # test holds the lock, in place of a wait() that's checking the sockets.
+    ZMQ.Poller([sub1, sub2]) do poller
+        t = Threads.@spawn try wait(poller) catch ex; ex end
+        watcher1 = getfield(sub1, :pollfd).fdwatcher.watcher
+        watcher2 = getfield(sub2, :pollfd).fdwatcher.watcher
+        # Both watchers only block on their sockets after wait() has armed
+        # them and blocked in wait(cond), and nothing else wakes it until the
+        # lock is released below.
+        @test timedwait(() -> !isempty(watcher1.notify.waitq) && !isempty(watcher2.notify.waitq), 5) == :ok
+
+        lock(poller.cond)
+        try
+            @lock watcher2.notify notify(watcher2.notify, InterruptException(); error=true)
+            @test timedwait(() -> @atomic(poller.interrupted), 5) == :ok
+
+            # Make sub1 ready. Its watcher wakes up, then blocks on the lock.
+            ZMQ.send(pub1, "foo")
+            @test timedwait(() -> isempty(watcher1.notify.waitq), 5) == :ok
+        finally
+            unlock(poller.cond)
+        end
+
+        @test fetch(t) isa InterruptException
+        @test isopen(poller)
+
+        # sub1 is still ready
+        @test wait(poller; timeout=5) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
     end
 
     # An InterruptException thrown to a watcher task shouldn't kill it, the
