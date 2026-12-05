@@ -198,7 +198,8 @@ end
 
 # Close the poller and wake up all the watchers and the consumer. Every
 # wait(::Poller) from now on throws `ex`, unless the poller was already closed.
-# This doesn't wait for the watchers to exit so it's safe to call from a watcher.
+# The woken watchers exit on their own and nothing waits for them, so this is
+# safe to call from a watcher (e.g. close(poller) in the interrupt_handler).
 function shutdown!(poller::Poller, ex::Exception)
     blocked = Tuple{Socket, PollFD}[]
 
@@ -220,7 +221,12 @@ function shutdown!(poller::Poller, ex::Exception)
         notify(poller.cond)
     end
 
-    # Wake the watchers that are blocked on their sockets
+    # Wake the watchers that are blocked on their sockets. interrupt_waiters()
+    # can throw, e.g. if the process is out of fds for the dup() (EMFILE). Then
+    # the watchers of this socket and of the sockets after it stay blocked, and
+    # calling this again does nothing because the poller is already closed.
+    # Each of those watchers still exits once its socket has an event or is
+    # closed, so they only leak until then.
     for (socket, pollfd) in blocked
         interrupt_waiters(socket, pollfd)
     end
@@ -422,15 +428,7 @@ Close a [`Poller`](@ref). It does not close the pollers sockets. This function
 is threadsafe and can be called at any time. Waiting on closed poller's will result in a `StateError`.
 """
 function Base.close(poller::Poller)
-    shutdown!(poller, StateError("Poller is closed"))
-
-    # Wait for the watcher tasks to exit. They're all either parked on the
-    # condition or blocked on an FDWatcher that shutdown!() closed, so this
-    # won't block for long. They also catch all exceptions so this won't throw.
-    for t in poller.tasks
-         # close(poller) could be called from a watcher task within the interrupt_handler
-        if t !== current_task()
-            wait(t)
-        end
+    if isopen(poller)
+        shutdown!(poller, StateError("Poller is closed"))
     end
 end

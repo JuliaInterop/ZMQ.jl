@@ -344,7 +344,8 @@ end
     poller = ZMQ.Poller([sub1, sub2])
     close(poller)
     @test length(poller.tasks) == 2
-    @test all(istaskdone, poller.tasks)
+    # close() doesn't wait for the watchers, but they should exit on their own
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
 
     # Test that closing is idempotent
     poller = ZMQ.Poller([sub1, sub2])
@@ -409,7 +410,8 @@ end
         @test wait(poller; timeout=5) == ZMQ.PollResult(sub1, true, false)
         @test ZMQ.recv(sub1, String) == "foo"
     end
-    @test getfield(sub1, :nwaiting) == 0
+    # close() doesn't wait for the watcher to stop waiting on the socket
+    @test timedwait(() -> getfield(sub1, :nwaiting) == 0, 5) == :ok
 
     # If a watcher is interrupted while it can't take the lock, wait() should
     # still throw the interrupt, even if it then finds a ready socket. Here the
@@ -485,6 +487,9 @@ end
             finally
                 close(poller)
             end
+            # The watcher logs after the handler fails, and close() doesn't
+            # wait for it, so wait for it to exit before checking the logs.
+            @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
         end
     end
 
@@ -612,7 +617,7 @@ end
     old_pollfd = getfield(pull1, :pollfd)
 
     close(poller)
-    @test all(istaskdone, poller.tasks)
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
     @test getfield(pull1, :pollfd) !== old_pollfd
     @test !isopen(old_pollfd.fdwatcher)
     @test !istaskdone(recv_task)
@@ -642,7 +647,7 @@ end
     # Every later call should throw it too
     @test (@test_throws StateError wait(poller)).value === ex
     close(poller)
-    @test all(istaskdone, poller.tasks)
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
 
     # If ZMQ can't read a socket's events then wait() should close the poller
     # and throw a StateError. Shutting down the context makes it fail with
