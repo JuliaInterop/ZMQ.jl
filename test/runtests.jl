@@ -486,6 +486,30 @@ end
     close(sub2)
     close(pub1)
     close(pub2)
+
+    # PUSH/PULL pairs don't suffer from the slow joiner problem
+    pushes = [ZMQ.Socket(ZMQ.PUSH) for _ in 1:2]
+    pulls = [ZMQ.Socket(ZMQ.PULL) for _ in 1:2]
+    for (i, (push, pull)) in enumerate(zip(pushes, pulls))
+        ZMQ.bind(pull, "inproc://poller-pull$(i)")
+        ZMQ.connect(push, "inproc://poller-pull$(i)")
+    end
+    push1, push2 = pushes
+    pull1, pull2 = pulls
+
+    # A timeout of 0 should check the sockets without blocking
+    ZMQ.Poller([pull1]) do poller
+        @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+        # It shouldn't have armed the watcher
+        @test !(@lock poller.cond poller.watchers[1].armed)
+
+        ZMQ.send(push1, "foo")
+        @test wait(poller; timeout=0) == ZMQ.PollResult(pull1, true, false)
+        @test ZMQ.recv(pull1, String) == "foo"
+    end
+
+    close.(pushes)
+    close.(pulls)
 end
 
 @testset "Utilities" begin

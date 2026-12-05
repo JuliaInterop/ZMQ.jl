@@ -219,9 +219,11 @@ end
 """
     wait(poller::Poller; timeout::Real=-1) -> PollResult
 
-Wait for an event on one of the sockets monitored by `poller` and return a
-[`PollResult`](@ref). If `timeout >= 0` then the call will time out after
-`timeout` seconds, otherwise it will block until an event.
+Wait for any socket monitored by `poller` to be ready (readable or writable, depending on the [`PollItem`](@ref)) and return a [`PollResult`](@ref).
+
+If `timeout > 0` then the call will throw a `TimeoutError` if no socket is ready within
+`timeout` seconds . A `timeout == 0` immediately throws a `TimeoutError` if no sockets are
+currently ready, and a negative `timeout` blocks until a socket is ready.
 
 !!! danger
     It is not threadsafe to use any of the sockets being monitored while the
@@ -229,8 +231,8 @@ Wait for an event on one of the sockets monitored by `poller` and return a
 
 # Throws
 - `ArgumentError`: if `poller` is closed.
-- [`TimeoutError`](@ref): if a non-negative `timeout` is given and an event is
-  not received in time.
+- [`TimeoutError`](@ref): if a non-negative `timeout` is given and no sockets are ready in
+  time.
 - `ErrorException`: if the poller was closed while waiting.
 - `StateError`: if a monitored socket was closed or errored.
 - Any exception that caused one of the poller's internal watcher tasks to fail.
@@ -282,7 +284,10 @@ function Base.wait(poller::Poller; timeout::Real=-1)
                     end
                 end
 
-                if timeout >= 0
+                if timeout == 0
+                    # No PollResults, so throw directly without using a timer
+                    throw(TimeoutError("Poll operation timed out.", timeout))
+                elseif timeout > 0
                     if isnothing(timer)
                         timer = Timer(timeout) do _
                             @lock cond notify(cond)
