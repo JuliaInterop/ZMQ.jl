@@ -101,12 +101,10 @@ function Base.close(socket::Socket)
 end
 
 # Raw FD access
-if Sys.isunix()
+@static if Sys.iswindows()
+    Base.fd(socket::Socket) = Libc.WindowsRawSocket(convert(Ptr{Cvoid}, socket.fd))
+else
     Base.fd(socket::Socket) = RawFD(socket.fd)
-end
-if Sys.iswindows()
-    using Base.Libc: WindowsRawSocket
-    Base.fd(socket::Socket) = WindowsRawSocket(convert(Ptr{Cvoid}, socket.fd))
 end
 
 Base.wait(socket::Socket) = wait(getfield(socket, :pollfd))
