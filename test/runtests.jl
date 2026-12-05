@@ -607,6 +607,25 @@ end
         end
     end
 
+    # A blocked wait() should wake when a socket polled for writable becomes
+    # writable, even though the watcher only waits for the ZMQ_FD to be
+    # readable. A PUSH socket can't send until a peer connects.
+    let push = ZMQ.Socket(ZMQ.PUSH), pull = ZMQ.Socket(ZMQ.PULL)
+        ZMQ.bind(push, "inproc://poller-writable")
+        ZMQ.Poller([ZMQ.PollItem(push; readable=false, writable=true)]) do poller
+            @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+
+            t = Threads.@spawn try wait(poller; timeout=5) catch ex; ex end
+            # Wait until wait() has armed the watcher and it's blocked
+            watcher = getfield(push, :pollfd).fdwatcher.watcher
+            @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+            ZMQ.connect(pull, "inproc://poller-writable")
+            @test fetch(t) == ZMQ.PollResult(push, false, true)
+        end
+        close(push)
+        close(pull)
+    end
+
     # Closing a poller should wake its watcher even if another task is waiting
     # on the same socket, and that task should keep waiting.
     poller = ZMQ.Poller([pull1])
