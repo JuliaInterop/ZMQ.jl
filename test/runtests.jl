@@ -525,6 +525,61 @@ end
         end
     end
 
+    # Closing a poller should wake its watcher even if another task is waiting
+    # on the same socket, and that task should keep waiting.
+    poller = ZMQ.Poller([pull1])
+    # Arm the watcher so that it blocks on the socket
+    @test_throws ZMQ.TimeoutError wait(poller; timeout=0.05)
+    recv_task = Threads.@spawn ZMQ.recv(pull1, String)
+    @test timedwait(() -> length(getfield(pull1, :pollfd).fdwatcher.watcher.notify.waitq) == 2, 5) == :ok
+    old_pollfd = getfield(pull1, :pollfd)
+
+    close(poller)
+    @test all(istaskdone, poller.tasks)
+    @test getfield(pull1, :pollfd) !== old_pollfd
+    @test !isopen(old_pollfd.fdwatcher)
+    @test !istaskdone(recv_task)
+
+    ZMQ.send(push1, "foo")
+    @test fetch(recv_task) == "foo"
+
+    # Closing one poller shouldn't affect another poller on the same socket
+    poller1 = ZMQ.Poller([pull1])
+    poller2 = ZMQ.Poller([pull1])
+    @test_throws ZMQ.TimeoutError wait(poller1; timeout=0.05)
+    @test_throws ZMQ.TimeoutError wait(poller2; timeout=0.05)
+    close(poller1)
+    ZMQ.send(push1, "foo")
+    @test wait(poller2; timeout=5) == ZMQ.PollResult(pull1, true, false)
+    @test ZMQ.recv(pull1, String) == "foo"
+    close(poller2)
+
+    # interrupt_waiters() should swap in a new PollFD and close the old one
+    let old_pollfd = getfield(pull1, :pollfd)
+        ZMQ.interrupt_waiters(pull1, old_pollfd)
+        @test getfield(pull1, :pollfd) !== old_pollfd
+        @test !isopen(old_pollfd.fdwatcher)
+        if Sys.isunix()
+            # Its dup() of the ZMQ_FD should be closed too. F_GETFD is 1 on
+            # Linux, macOS and the BSDs.
+            @test @ccall(fcntl(old_pollfd.fd::RawFD, 1::Cint)::Cint) == -1
+        end
+    end
+
+    # If the socket's PollFD was already swapped out then it should keep the
+    # current one and close the new one it made. There's no reference to that
+    # one, so on unix compare this process's fd count (/dev/fd only lists the
+    # fds of the process reading it).
+    let stale_pollfd = ZMQ.PollFD(fd(pull1)), current_pollfd = getfield(pull1, :pollfd)
+        n_fds() = Sys.isunix() ? length(readdir("/dev/fd")) : 0
+        nfds = n_fds()
+        ZMQ.interrupt_waiters(pull1, stale_pollfd)
+        @test getfield(pull1, :pollfd) === current_pollfd
+        @test isopen(stale_pollfd.fdwatcher)
+        @test n_fds() == nfds
+        close(stale_pollfd)
+    end
+
     close.(pushes)
     close.(pulls)
 end

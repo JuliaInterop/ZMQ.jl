@@ -11,7 +11,7 @@ function _send(socket::Socket, zmsg, more::Bool=false)
                 wait(socket)
             end
         else
-            notify_is_expensive = !isempty(getfield(socket,:pollfd).watcher.notify.waitq)
+            notify_is_expensive = has_waiters(socket)
             if notify_is_expensive
                 socket.events != 0 && notify(socket)
             end
@@ -100,7 +100,7 @@ function _recv!(socket::Socket, zmsg)
                 end
             end
         else
-            notify_is_expensive = !isempty(getfield(socket,:pollfd).watcher.notify.waitq)
+            notify_is_expensive = has_waiters(socket)
 
             if notify_is_expensive
                 socket.events != 0 && notify(socket)
