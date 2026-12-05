@@ -508,6 +508,23 @@ end
         @test ZMQ.recv(pull1, String) == "foo"
     end
 
+    # Sockets that are ready should be returned in turn. Nothing is received
+    # between the waits, so without round-robin every call would return pull1.
+    ZMQ.Poller([pull1, pull2]) do poller
+        for _ in 1:2
+            ZMQ.send(push1, "foo")
+            ZMQ.send(push2, "bar")
+        end
+
+        results = [wait(poller).socket for _ in 1:4]
+        @test results == [pull1, pull2, pull1, pull2]
+
+        for _ in 1:2
+            @test ZMQ.recv(pull1, String) == "foo"
+            @test ZMQ.recv(pull2, String) == "bar"
+        end
+    end
+
     close.(pushes)
     close.(pulls)
 end

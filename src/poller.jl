@@ -78,6 +78,8 @@ Base.@kwdef mutable struct Poller
     const cond::Threads.Condition = Threads.Condition()
     const interrupt_handler::Union{Nothing, Base.Callable} = nothing
     @atomic closed::Bool
+    # Index of the watcher to start checking from, so that one busy socket
+    # can't starve the others. Protected by cond.
     next_start::Int = 1
 end
 
@@ -221,13 +223,17 @@ end
 
 Wait for any socket monitored by `poller` to be ready (readable or writable, depending on the [`PollItem`](@ref)) and return a [`PollResult`](@ref).
 
+Multiple ready sockets are returned in turn, to prevent busy sockets from starving
+less-active sockets.
+
 If `timeout > 0` then the call will throw a `TimeoutError` if no socket is ready within
 `timeout` seconds . A `timeout == 0` immediately throws a `TimeoutError` if no sockets are
 currently ready, and a negative `timeout` blocks until a socket is ready.
 
 !!! danger
     It is not threadsafe to use any of the sockets being monitored while the
-    function is executing.
+    function is executing. That includes waiting on another poller that
+    monitors one of the same sockets.
 
 # Throws
 - `ArgumentError`: if `poller` is closed.
