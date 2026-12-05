@@ -479,6 +479,9 @@ end
     close(poller)
     @test repr(poller) == "ZMQ.Poller([Socket(SUB, inproc://pub2)]) (closed)"
 
+    # PollItem's must poll for something
+    @test_throws ArgumentError ZMQ.PollItem(sub2; readable=false)
+
     close(sub1)
     close(sub2)
     close(pub1)

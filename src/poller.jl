@@ -2,6 +2,14 @@ struct PollItem
     socket::Socket
     readable::Bool
     writable::Bool
+
+    function PollItem(socket::Socket, readable::Bool, writable::Bool)
+        if !readable && !writable
+            throw(ArgumentError("A PollItem must poll for at least one of readable or writable"))
+        end
+
+        new(socket, readable, writable)
+    end
 end
 
 """
