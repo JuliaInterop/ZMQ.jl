@@ -2,6 +2,16 @@ struct PollItem
     socket::Socket
     readable::Bool
     writable::Bool
+
+    function PollItem(socket::Socket, readable::Bool, writable::Bool)
+        isopen(socket) || throw(ArgumentError("Cannot poll a closed socket: $(socket)"))
+
+        if !readable && !writable
+            throw(ArgumentError("A PollItem must poll for at least one of readable or writable"))
+        end
+
+        new(socket, readable, writable)
+    end
 end
 
 """
@@ -36,7 +46,9 @@ Base.@kwdef mutable struct _Watcher
     const item::PollItem
     # Protected by the Poller's cond lock
     armed::Bool = false
-    failure::Union{Nothing, Exception} = nothing
+    # The socket's PollFD that the watcher is waiting on, if any. Protected by
+    # the Poller's cond lock.
+    waiting_on::Union{PollFD, Nothing} = nothing
 end
 
 """
@@ -68,6 +80,15 @@ Base.@kwdef mutable struct Poller
     const cond::Threads.Condition = Threads.Condition()
     const interrupt_handler::Union{Nothing, Base.Callable} = nothing
     @atomic closed::Bool
+    # What wait(::Poller) throws once the poller is closed, set by shutdown!().
+    # Protected by cond.
+    exception::Union{Exception, Nothing} = nothing
+    # Set by a watcher that caught an InterruptException, so that a running
+    # wait(::Poller) throws one. It's atomic so that the watcher can set it
+    # without taking cond's lock, which wait(::Poller) may be holding.
+    @atomic interrupted::Bool
+    # Index of the watcher to start checking from, so that one busy socket
+    # can't starve the others. Protected by cond.
     next_start::Int = 1
 end
 
@@ -81,64 +102,133 @@ Base.isopen(poller::Poller) = !@atomic(poller.closed)
 
 function _watcher_loop(poller::Poller, w::_Watcher)
     cond = poller.cond
+    socket = w.item.socket
+    # Whether we caught an InterruptException and still have to wake
+    # wait(::Poller) so that it sees poller.interrupted
+    wake_for_interrupt = false
 
-    try
-        while true
-            try
-                # Wait until wait(::Poller) arms us (or we're closed)
-                @lock cond begin
-                    while !w.armed && isopen(poller)
-                        wait(cond)
-                    end
-
-                    if !isopen(poller)
-                        return
-                    end
-                end
-
-                # Wait on the socket's FDWatcher
-                try
-                    wait(w.item.socket)
-                catch ex
-                    if ex isa EOFError
-                        # The socket and its FDWatcher were closed
-                        return
-                    else
-                        rethrow()
-                    end
-                end
-
-                # Wake wait(::Poller) and disarm ourselves
-                @lock cond begin
-                    if !isopen(poller)
-                        return
-                    end
-
-                    w.armed = false
+    while true
+        try
+            pollfd = @lock cond begin
+                # This is done here rather than in the catch block so that if
+                # taking the lock is interrupted too, we just try again.
+                if wake_for_interrupt
+                    wake_for_interrupt = false
                     notify(cond)
                 end
-            catch ex
-                if ex isa InterruptException && !isnothing(poller.interrupt_handler)
-                    # Some environments (e.g. IJulia) may throw an
-                    # InterruptException to any task. If there's a handler we
-                    # pass the exception to it and keep running, and if the
-                    # handler itself throws we only log the error.
+
+                # Wait until wait(::Poller) arms us (or we're closed)
+                while !w.armed && isopen(poller)
+                    wait(cond)
+                end
+
+                if !isopen(poller)
+                    return
+                end
+
+                # This must be done under the lock so that either shutdown!()
+                # sees what we're waiting on and interrupts it, or we see that
+                # the poller was closed.
+                w.waiting_on = getfield(socket, :pollfd, :acquire)
+            end
+
+                if !isnothing(pollfd)
+                    modifyfield!(socket, :nwaiting, +, 1, :sequentially_consistent)
+                    try
+                        wait(pollfd.fdwatcher)
+                    catch ex
+                        # The FDWatcher was closed, either by close(socket) or
+                        # by interrupt_waiters(). Either way wait(::Poller)
+                        # should check the socket.
+                        if !(ex isa EOFError)
+                            rethrow()
+                        end
+                    finally
+                        modifyfield!(socket, :nwaiting, -, 1, :sequentially_consistent)
+                    end
+                end
+
+                # Wake wait(::Poller) and disarm ourselves. Three paths lead/end here:
+                #   - pollfd === nothing (socket was closed)
+                #   - fdwatcher notified (socket is ready)
+                #   - fdwatcher errored (socket or poller was closed)
+                @lock cond begin
+                    w.waiting_on = nothing
+                    if !isopen(poller)
+                        return
+                    end
+
+                w.armed = false
+                notify(cond)
+            end
+        catch ex
+            if ex isa InterruptException
+                # Some environments (e.g. IJulia) may throw an
+                # InterruptException to any task. We keep running, and either
+                # pass it on at the top of the loop or give it to the handler
+                # if there is one. If the handler itself throws we only log the
+                # error. Either way an armed watcher goes back to waiting on its
+                # socket, and an event it missed is found by the next
+                # wait(::Poller) when it checks the sockets.
+                if isnothing(poller.interrupt_handler)
+                    # Set the flag now, without the lock, so that a
+                    # wait(::Poller) that holds the lock sees it before it
+                    # returns. Then wake it at the top of the loop in case it's
+                    # blocked.
+                    @atomic poller.interrupted = true
+                    wake_for_interrupt = true
+                else
                     try
                         poller.interrupt_handler(ex)
                     catch handler_ex
                         @error "Poller interrupt_handler failed" exception=(handler_ex, catch_backtrace())
                     end
-                else
-                    # Save the exception for wait(::Poller) to throw. We don't
-                    # let the task fail because close(::Poller) waits on it and
-                    # shouldn't throw.
-                    @lock cond w.failure = ex
-                    return
                 end
+            else
+                # Close the poller so that wait(::Poller) throws. The message
+                # doesn't show the socket because that would read its options
+                # from this task. We don't let the task fail because
+                # close(::Poller) waits on it and shouldn't throw.
+                shutdown!(poller, StateError("Poller failed: $(sprint(showerror, ex))"))
+                return
             end
         end
-    finally
-        @lock cond notify(cond)
+    end
+end
+
+# Close the poller and wake up all the watchers and the consumer. Every
+# wait(::Poller) from now on throws `ex`, unless the poller was already closed.
+# The woken watchers exit on their own and nothing waits for them, so this is
+# safe to call from a watcher (e.g. close(poller) in the interrupt_handler).
+function shutdown!(poller::Poller, ex::Exception)
+    blocked = Tuple{Socket, PollFD}[]
+
+    @lock poller.cond begin
+        if !isopen(poller)
+            return
+        end
+
+        @atomic poller.closed = true
+        poller.exception = ex
+
+        for w in poller.watchers
+            if !isnothing(w.waiting_on)
+                push!(blocked, (w.item.socket, w.waiting_on))
+            end
+        end
+
+        # Wake the consumer and any parked watchers
+        notify(poller.cond)
+    end
+
+    # Wake the watchers that are blocked on their sockets. interrupt_waiters()
+    # can throw, e.g. if the process is out of fds for the dup() (EMFILE). Then
+    # the watchers of this socket and of the sockets after it stay blocked, and
+    # calling this again does nothing because the poller is already closed.
+    # Each of those watchers still exits once its socket has an event or is
+    # closed, so they only leak until then.
+    for (socket, pollfd) in blocked
+        interrupt_waiters(socket, pollfd)
     end
 end
 
@@ -150,25 +240,18 @@ flexibility since you can specify which events to monitor for each socket. It
 must be closed with `close(poller)` when finished with.
 
 `interrupt_handler`, if given, is a function that will be called with the
-`InterruptException` when one is thrown to one of the poller's internal tasks.
-This is useful in environments like IJulia where an `InterruptException` may be
-thrown to any task, and the poller will keep working afterwards. If no handler
-is given then the next call to [`wait(::Poller)`](@ref) will close the poller
-and throw the `InterruptException`.
+`InterruptException` when one is thrown to one of the poller's internal tasks,
+which environments like IJulia may do. If no handler is given then a
+[`wait(::Poller)`](@ref) that is running throws an `InterruptException`. Either
+way the poller keeps working.
 """
 function Poller(items::Vector{PollItem}; interrupt_handler=nothing)
     if isempty(items)
         throw(ArgumentError("Cannot create a Poller with no items"))
     end
 
-    for item in items
-        if !isopen(item.socket)
-            throw(ArgumentError("Cannot poll a closed socket: $(item.socket)"))
-        end
-    end
-
     watchers = [_Watcher(; item) for item in items]
-    poller = Poller(; watchers, interrupt_handler, closed=false)
+    poller = Poller(; watchers, interrupt_handler, closed=false, interrupted=false)
 
     for w in watchers
         push!(poller.tasks, Threads.@spawn _watcher_loop(poller, w))
@@ -205,32 +288,44 @@ end
 # readiness masked to what the PollItem actually requested. Reading ZMQ_EVENTS
 # also resets the edge-triggered ZMQ_FD, which is what lets the watchers block
 # without spinning.
-function _readiness(w::_Watcher)
-    events = w.item.socket.events
-    readable = w.item.readable && (events & lib.ZMQ_POLLIN) != 0
-    writable = w.item.writable && (events & lib.ZMQ_POLLOUT) != 0
+function _readiness(item::PollItem)
+    events = Ref{Cint}()
+    while lib.zmq_getsockopt(item.socket, lib.ZMQ_EVENTS, events, Ref(Csize_t(sizeof(Cint)))) != 0
+        # EINTR means a signal interrupted the read, so we can try again
+        if lib.zmq_errno() != Libc.EINTR
+            throw(StateError("Failed to check a monitored socket: $(jl_zmq_error_str())"))
+        end
+    end
+
+    readable = item.readable && (events[] & lib.ZMQ_POLLIN) != 0
+    writable = item.writable && (events[] & lib.ZMQ_POLLOUT) != 0
     return readable, writable
 end
 
 """
     wait(poller::Poller; timeout::Real=-1) -> PollResult
 
-Wait for an event on one of the sockets monitored by `poller` and return a
-[`PollResult`](@ref). If `timeout >= 0` then the call will time out after
-`timeout` seconds, otherwise it will block until an event.
+Wait for any socket monitored by `poller` to be ready (readable or writable, depending on the [`PollItem`](@ref)) and return a [`PollResult`](@ref).
+
+Multiple ready sockets are returned in turn, to prevent busy sockets from starving
+less-active sockets.
+
+If `timeout > 0` then the call will throw a `TimeoutError` if no socket is ready within
+`timeout` seconds . A `timeout == 0` immediately throws a `TimeoutError` if no sockets are
+currently ready, and a negative `timeout` blocks until a socket is ready.
 
 !!! danger
     It is not threadsafe to use any of the sockets being monitored while the
-    function is executing.
+    function is executing. That includes waiting on another poller that
+    monitors one of the same sockets.
 
 # Throws
-- `ArgumentError`: if `poller` is closed.
-- [`TimeoutError`](@ref): if a non-negative `timeout` is given and an event is
-  not received in time.
-- `ErrorException`: if the poller was closed while waiting.
-- `StateError`: if a monitored socket was closed or errored.
-- Any exception that caused one of the poller's internal watcher tasks to fail.
-  This also closes the poller.
+- [`TimeoutError`](@ref): if a non-negative `timeout` is given and no sockets are ready in
+  time. The poller is still open.
+- `StateError`: if the poller is closed or failed (an internal socket watcher failed, or a
+  polled socket was closed). Every later call will rethrow the original exception. Because
+  sockets are checked in turn, a closed socket will be noticed in <N calls, where N is the
+  number of polled sockets.
 """
 function Base.wait(poller::Poller; timeout::Real=-1)
     cond = poller.cond
@@ -239,46 +334,64 @@ function Base.wait(poller::Poller; timeout::Real=-1)
     timer = nothing
 
     @lock cond begin
-        if !isopen(poller)
-            throw(ArgumentError("Poller is closed, cannot wait on it."))
-        end
+        # Drop an interrupt that a watcher got while no one was waiting on the poller
+        @atomic poller.interrupted = false
 
         try
             while true
                 if !isopen(poller)
-                    error("Poller was closed")
-                end
-
-                # If a watcher failed then mark the poller as closed and throw
-                # its exception. The caller still needs to call close() to
-                # clean up the other watchers.
-                for w in poller.watchers
-                    if !isnothing(w.failure)
-                        @atomic poller.closed = true
-                        notify(cond)
-                        throw(w.failure)
-                    end
+                    throw(poller.exception)
                 end
 
                 # Check the socket statuses, starting the scan just after the
                 # last socket we returned so that no socket is starved.
                 n = length(poller.watchers)
+                found = 0
+                readable = writable = false
                 for offset in 0:n - 1
                     idx = mod1(poller.next_start + offset, n)
-                    w = poller.watchers[idx]
-                    if !isopen(w.item.socket)
-                        throw(StateError("A monitored socket was closed: $(w.item.socket)"))
+                    item = poller.watchers[idx].item
+                    if !isopen(item.socket)
+                        shutdown!(poller, StateError("A monitored socket was closed: $(item.socket)"))
+                        throw(poller.exception)
                     end
 
-                    readable, writable = _readiness(w)
+                    readable, writable = try
+                        _readiness(item)
+                    catch ex
+                        # The socket can't be polled anymore. Only a
+                        # StateError closes the poller, an InterruptException
+                        # thrown to this task just aborts this call.
+                        if ex isa StateError
+                            shutdown!(poller, ex)
+                        end
+                        rethrow()
+                    end
 
                     if readable || writable
-                        poller.next_start = mod1(idx + 1, n)
-                        return PollResult(w.item.socket, readable, writable)
+                        found = idx
+                        break
                     end
                 end
 
-                if timeout >= 0
+                # A watcher that was interrupted while we held the lock has set
+                # this without the lock. Checking it here, before returning,
+                # timing out or blocking, means that the interrupt aborts this
+                # call. A ready socket stays ready, so the next call still
+                # returns it.
+                if @atomicswap(poller.interrupted = false)
+                    throw(InterruptException())
+                end
+
+                if found != 0
+                    poller.next_start = mod1(found + 1, n)
+                    return PollResult(poller.watchers[found].item.socket, readable, writable)
+                end
+
+                if timeout == 0
+                    # No PollResults, so throw directly without using a timer
+                    throw(TimeoutError("Poll operation timed out.", timeout))
+                elseif timeout > 0
                     if isnothing(timer)
                         timer = Timer(timeout) do _
                             @lock cond notify(cond)
@@ -312,70 +425,10 @@ end
     close(poller::Poller)
 
 Close a [`Poller`](@ref). It does not close the pollers sockets. This function
-is threadsafe and can be called at any time.
+is threadsafe and can be called at any time. Waiting on closed poller's will result in a `StateError`.
 """
 function Base.close(poller::Poller)
-    # We don't return early if the poller is already closed because
-    # wait(::Poller) marks it as closed when a watcher fails, and we still need
-    # to clean up the other watchers. It's safe to run this more than once.
-    @lock poller.cond begin
-        @atomic poller.closed = true
-        # Wake wait(::Poller) and any watchers waiting to be armed
-        notify(poller.cond)
-    end
-
-    # Wake any watchers blocked in wait(socket) so they exit. A single notify
-    # can be missed if another task waiting on the same FDWatcher (e.g. one in
-    # recv()) clears the event before the watcher gets to wait(socket), so we
-    # retry a few times. Normally the watchers exit almost immediately, so
-    # before each sleep we yield for a short while to give them a chance to
-    # run, which avoids paying for the (~1ms minimum) sleep in the common case.
-    all_done() = all(istaskdone, poller.tasks)
-    for _ in 1:10
-        for (w, t) in zip(poller.watchers, poller.tasks)
-            if istaskdone(t)
-                continue
-            end
-
-            try
-                notify(w.item.socket)
-            catch ex
-                if !(ex isa ArgumentError)
-                    rethrow()
-                end
-
-                # The socket was closed concurrently, its FDWatcher closing
-                # will wake the watcher instead.
-            end
-        end
-
-        spin_start = time_ns()
-        while !all_done() && time_ns() - spin_start < 100_000
-            yield()
-        end
-
-        if all_done()
-            break
-        end
-
-        sleep(0.001)
-    end
-
-    timed_out_sockets = Socket[w.item.socket for (w, t) in zip(poller.watchers, poller.tasks)
-                               if !istaskdone(t)]
-    if !isempty(timed_out_sockets)
-        @warn "Timed out waiting for the watchers of these sockets to exit" timed_out_sockets
-    end
-
-    # Wait for the watcher tasks to exit, except for any that timed out since
-    # waiting on those could hang. They'll exit by themselves on their next
-    # FDWatcher event (or when their socket is closed) since the poller is
-    # marked as closed.
-    for (w, t) in zip(poller.watchers, poller.tasks)
-        if w.item.socket in timed_out_sockets
-            continue
-        end
-
-        wait(t)
+    if isopen(poller)
+        shutdown!(poller, StateError("Poller is closed"))
     end
 end

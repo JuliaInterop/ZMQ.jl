@@ -344,7 +344,8 @@ end
     poller = ZMQ.Poller([sub1, sub2])
     close(poller)
     @test length(poller.tasks) == 2
-    @test all(istaskdone, poller.tasks)
+    # close() doesn't wait for the watchers, but they should exit on their own
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
 
     # Test that closing is idempotent
     poller = ZMQ.Poller([sub1, sub2])
@@ -352,7 +353,7 @@ end
     close(poller)
 
     # Waiting on a closed poller should throw
-    @test_throws ArgumentError wait(poller)
+    @test_throws StateError wait(poller)
 
     # Smoke test
     ZMQ.Poller([sub1, sub2]) do poller
@@ -365,27 +366,83 @@ end
         @test ZMQ.recv(sub2, String) == "bar"
     end
 
-    # If a watcher fails then wait() should throw its exception and close the
+    # If a watcher fails then wait() should throw a StateError and close the
     # poller, but close() should not throw.
     ZMQ.Poller([sub1, sub2]) do poller
-        poller.watchers[1].failure = ErrorException("injected watcher failure")
-        @test_throws ErrorException wait(poller)
+        # Let the watchers park in their wait(), then make one of them fail
+        sleep(0.1)
+        schedule(poller.tasks[1], ErrorException("injected watcher failure"); error=true)
+        @test_throws StateError wait(poller)
         @test !isopen(poller)
     end
 
     # Without an interrupt_handler, an InterruptException thrown to a watcher
-    # should be treated like any other watcher failure.
+    # while no wait() is running should be dropped, and the poller should keep
+    # working.
     ZMQ.Poller([sub1, sub2]) do poller
         # Let the watchers park in their wait(), then interrupt one of them
         sleep(0.1)
         schedule(poller.tasks[1], InterruptException(); error=true)
+        @test timedwait(() -> @atomic(poller.interrupted), 5) == :ok
 
-        # The watcher should record the failure and exit cleanly
-        @test timedwait(() -> istaskdone(poller.tasks[1]), 5) == :ok
-        @test !istaskfailed(poller.tasks[1])
+        @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+        @test isopen(poller)
+        @test !istaskdone(poller.tasks[1])
 
-        @test_throws InterruptException wait(poller)
-        @test !isopen(poller)
+        ZMQ.send(pub1, "foo")
+        @test wait(poller) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
+    end
+
+    # An InterruptException thrown to a watcher that's blocked on its socket
+    # should interrupt the running wait(), and the poller should keep working.
+    ZMQ.Poller([sub1, sub2]) do poller
+        t = Threads.@spawn try wait(poller) catch ex; ex end
+        watcher = getfield(sub1, :pollfd).fdwatcher.watcher
+        @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+        @lock watcher.notify notify(watcher.notify, InterruptException(); error=true)
+
+        @test fetch(t) isa InterruptException
+        @test isopen(poller)
+        @test !istaskdone(poller.tasks[1])
+
+        ZMQ.send(pub1, "foo")
+        @test wait(poller; timeout=5) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
+    end
+    # close() doesn't wait for the watcher to stop waiting on the socket
+    @test timedwait(() -> getfield(sub1, :nwaiting) == 0, 5) == :ok
+
+    # If a watcher is interrupted while it can't take the lock, wait() should
+    # still throw the interrupt, even if it then finds a ready socket. Here the
+    # test holds the lock, in place of a wait() that's checking the sockets.
+    ZMQ.Poller([sub1, sub2]) do poller
+        t = Threads.@spawn try wait(poller) catch ex; ex end
+        watcher1 = getfield(sub1, :pollfd).fdwatcher.watcher
+        watcher2 = getfield(sub2, :pollfd).fdwatcher.watcher
+        # Both watchers only block on their sockets after wait() has armed
+        # them and blocked in wait(cond), and nothing else wakes it until the
+        # lock is released below.
+        @test timedwait(() -> !isempty(watcher1.notify.waitq) && !isempty(watcher2.notify.waitq), 5) == :ok
+
+        lock(poller.cond)
+        try
+            @lock watcher2.notify notify(watcher2.notify, InterruptException(); error=true)
+            @test timedwait(() -> @atomic(poller.interrupted), 5) == :ok
+
+            # Make sub1 ready. Its watcher wakes up, then blocks on the lock.
+            ZMQ.send(pub1, "foo")
+            @test timedwait(() -> isempty(watcher1.notify.waitq), 5) == :ok
+        finally
+            unlock(poller.cond)
+        end
+
+        @test fetch(t) isa InterruptException
+        @test isopen(poller)
+
+        # sub1 is still ready
+        @test wait(poller; timeout=5) == ZMQ.PollResult(sub1, true, false)
+        @test ZMQ.recv(sub1, String) == "foo"
     end
 
     # An InterruptException thrown to a watcher task shouldn't kill it, the
@@ -430,13 +487,38 @@ end
             finally
                 close(poller)
             end
+            # The watcher logs after the handler fails, and close() doesn't
+            # wait for it, so wait for it to exit before checking the logs.
+            @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
         end
     end
 
-    # Closing a monitored socket should make wait() throw a StateError
-    ZMQ.Poller([sub1, sub2]) do poller
+    # Closing a monitored socket should close the poller when wait() reaches it
+    # in the scan, so a ready socket before it is still returned first. Then
+    # wait() should throw a StateError, and every later call the same one.
+    ZMQ.Poller([sub2, sub1]) do poller
+        ZMQ.send(pub2, "foo")
         close(sub1)
-        @test_throws r"A monitored socket was closed" wait(poller)
+        @test wait(poller) == ZMQ.PollResult(sub2, true, false)
+        ex = (@test_throws StateError wait(poller)).value
+        @test !isopen(poller)
+        @test (@test_throws StateError wait(poller)).value === ex
+    end
+    @test ZMQ.recv(sub2, String) == "foo"
+
+    # Closing a socket should wake a blocked wait(), which then throws
+    let sub3 = ZMQ.Socket(ZMQ.SUB)
+        ZMQ.Poller([sub2, sub3]) do poller
+            t = Threads.@spawn try wait(poller) catch ex; ex end
+            # Wait until wait() has armed sub3's watcher and it's blocked
+            watcher = getfield(sub3, :pollfd).fdwatcher.watcher
+            @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+            close(sub3)
+            ex = fetch(t)
+            @test ex isa StateError
+            @test !isopen(poller)
+            @test (@test_throws StateError wait(poller)).value === ex
+        end
     end
 
     # It shouldn't be possible to create a poller with closed sockets
@@ -461,16 +543,16 @@ end
     # trigger any race conditions.
     for _ in 1:10
         ZMQ.Poller([sub2]) do poller
-            t = Threads.@spawn wait(poller)
+            t = Threads.@spawn try wait(poller) catch ex; ex end
 
             if rand() > 0.5
                 sleep(0.001)
             end
             close(poller)
 
-            # We expect either the poller to be closed in the initial checks, or
-            # potentially while it's taking from the channel.
-            @test_throws r"Poller (was|is) closed" fetch(t)
+            # Whether close() runs before or during the wait(), it should
+            # throw a StateError.
+            @test fetch(t) isa StateError
         end
     end
 
@@ -479,10 +561,155 @@ end
     close(poller)
     @test repr(poller) == "ZMQ.Poller([Socket(SUB, inproc://pub2)]) (closed)"
 
+    # PollItem's must poll for something
+    @test_throws ArgumentError ZMQ.PollItem(sub2; readable=false)
+
     close(sub1)
     close(sub2)
     close(pub1)
     close(pub2)
+
+    # PUSH/PULL pairs don't suffer from the slow joiner problem
+    pushes = [ZMQ.Socket(ZMQ.PUSH) for _ in 1:2]
+    pulls = [ZMQ.Socket(ZMQ.PULL) for _ in 1:2]
+    for (i, (push, pull)) in enumerate(zip(pushes, pulls))
+        ZMQ.bind(pull, "inproc://poller-pull$(i)")
+        ZMQ.connect(push, "inproc://poller-pull$(i)")
+    end
+    push1, push2 = pushes
+    pull1, pull2 = pulls
+
+    # A timeout of 0 should check the sockets without blocking
+    ZMQ.Poller([pull1]) do poller
+        @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+        # It shouldn't have armed the watcher
+        @test !(@lock poller.cond poller.watchers[1].armed)
+
+        ZMQ.send(push1, "foo")
+        @test wait(poller; timeout=0) == ZMQ.PollResult(pull1, true, false)
+        @test ZMQ.recv(pull1, String) == "foo"
+    end
+
+    # Sockets that are ready should be returned in turn. Nothing is received
+    # between the waits, so without round-robin every call would return pull1.
+    ZMQ.Poller([pull1, pull2]) do poller
+        for _ in 1:2
+            ZMQ.send(push1, "foo")
+            ZMQ.send(push2, "bar")
+        end
+
+        results = [wait(poller).socket for _ in 1:4]
+        @test results == [pull1, pull2, pull1, pull2]
+
+        for _ in 1:2
+            @test ZMQ.recv(pull1, String) == "foo"
+            @test ZMQ.recv(pull2, String) == "bar"
+        end
+    end
+
+    # A blocked wait() should wake when a socket polled for writable becomes
+    # writable, even though the watcher only waits for the ZMQ_FD to be
+    # readable. A PUSH socket can't send until a peer connects.
+    let push = ZMQ.Socket(ZMQ.PUSH), pull = ZMQ.Socket(ZMQ.PULL)
+        ZMQ.bind(push, "inproc://poller-writable")
+        ZMQ.Poller([ZMQ.PollItem(push; readable=false, writable=true)]) do poller
+            @test_throws ZMQ.TimeoutError wait(poller; timeout=0)
+
+            t = Threads.@spawn try wait(poller; timeout=5) catch ex; ex end
+            # Wait until wait() has armed the watcher and it's blocked
+            watcher = getfield(push, :pollfd).fdwatcher.watcher
+            @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+            ZMQ.connect(pull, "inproc://poller-writable")
+            @test fetch(t) == ZMQ.PollResult(push, false, true)
+        end
+        close(push)
+        close(pull)
+    end
+
+    # Closing a poller should wake its watcher even if another task is waiting
+    # on the same socket, and that task should keep waiting.
+    poller = ZMQ.Poller([pull1])
+    # Arm the watcher so that it blocks on the socket
+    @test_throws ZMQ.TimeoutError wait(poller; timeout=0.05)
+    recv_task = Threads.@spawn ZMQ.recv(pull1, String)
+    @test timedwait(() -> length(getfield(pull1, :pollfd).fdwatcher.watcher.notify.waitq) == 2, 5) == :ok
+    old_pollfd = getfield(pull1, :pollfd)
+
+    close(poller)
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
+    @test getfield(pull1, :pollfd) !== old_pollfd
+    @test !isopen(old_pollfd.fdwatcher)
+    @test !istaskdone(recv_task)
+
+    ZMQ.send(push1, "foo")
+    @test fetch(recv_task) == "foo"
+
+    # Closing one poller shouldn't affect another poller on the same socket
+    poller1 = ZMQ.Poller([pull1])
+    poller2 = ZMQ.Poller([pull1])
+    @test_throws ZMQ.TimeoutError wait(poller1; timeout=0.05)
+    @test_throws ZMQ.TimeoutError wait(poller2; timeout=0.05)
+    close(poller1)
+    ZMQ.send(push1, "foo")
+    @test wait(poller2; timeout=5) == ZMQ.PollResult(pull1, true, false)
+    @test ZMQ.recv(pull1, String) == "foo"
+    close(poller2)
+
+    # If a watcher's wait on the socket fails then wait() should throw a
+    # StateError, but close() should not.
+    poller = ZMQ.Poller([pull1])
+    @test_throws ZMQ.TimeoutError wait(poller; timeout=0.05)
+    watcher = getfield(pull1, :pollfd).fdwatcher.watcher
+    @test timedwait(() -> !isempty(watcher.notify.waitq), 5) == :ok
+    @lock watcher.notify notify(watcher.notify, ErrorException("boom"); error=true)
+    ex = (@test_throws StateError wait(poller)).value
+    # Every later call should throw it too
+    @test (@test_throws StateError wait(poller)).value === ex
+    close(poller)
+    @test timedwait(() -> all(istaskdone, poller.tasks), 5) == :ok
+
+    # If ZMQ can't read a socket's events then wait() should close the poller
+    # and throw a StateError. Shutting down the context makes it fail with
+    # ETERM.
+    ZMQ.Context() do ctx
+        pull = ZMQ.Socket(ctx, ZMQ.PULL)
+        ZMQ.Poller([pull]) do poller
+            @test ZMQ.lib.zmq_ctx_shutdown(ctx) == 0
+            ex = (@test_throws StateError wait(poller; timeout=5)).value
+            @test !isopen(poller)
+            @test (@test_throws StateError wait(poller)).value === ex
+        end
+        close(pull)
+    end
+
+    # interrupt_waiters() should swap in a new PollFD and close the old one
+    let old_pollfd = getfield(pull1, :pollfd)
+        ZMQ.interrupt_waiters(pull1, old_pollfd)
+        @test getfield(pull1, :pollfd) !== old_pollfd
+        @test !isopen(old_pollfd.fdwatcher)
+        if Sys.isunix()
+            # Its dup() of the ZMQ_FD should be closed too. F_GETFD is 1 on
+            # Linux, macOS and the BSDs.
+            @test @ccall(fcntl(old_pollfd.fd::RawFD, 1::Cint)::Cint) == -1
+        end
+    end
+
+    # If the socket's PollFD was already swapped out then it should keep the
+    # current one and close the new one it made. There's no reference to that
+    # one, so on unix compare this process's fd count (/dev/fd only lists the
+    # fds of the process reading it).
+    let stale_pollfd = ZMQ.PollFD(fd(pull1)), current_pollfd = getfield(pull1, :pollfd)
+        n_fds() = Sys.isunix() ? length(readdir("/dev/fd")) : 0
+        nfds = n_fds()
+        ZMQ.interrupt_waiters(pull1, stale_pollfd)
+        @test getfield(pull1, :pollfd) === current_pollfd
+        @test isopen(stale_pollfd.fdwatcher)
+        @test n_fds() == nfds
+        close(stale_pollfd)
+    end
+
+    close.(pushes)
+    close.(pulls)
 end
 
 @testset "Utilities" begin
